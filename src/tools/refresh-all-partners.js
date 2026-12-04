@@ -42,6 +42,21 @@ import { closeScrapeBrowsers } from '../compare/sources.js';
 import { listPartners } from '../compare/partners.js';
 import { saveComparisonRun, recentComparisonRuns, storageKind } from '../db.js';
 
+// One store's scrape must never be able to freeze the whole sweep. On
+// 2026-12-04 both scheduled jobs sat "running" for 3h+ on a single store (no log
+// output, no error), so every later store — and every "Refresh all stores"
+// click, which only queues requests for this job — went unprocessed. The
+// scrape keeps running in the background if it's abandoned; the loop just moves on.
+export const PARTNER_SCRAPE_TIMEOUT_MS =
+  Math.max(1, Number(process.env.PARTNER_SCRAPE_TIMEOUT_MINUTES) || 20) * 60 * 1000;
+export function withTimeout(promise, ms, label) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${label} timed out after ${Math.round(ms / 60000)} min — skipped`)), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
 // The job itself, exported so the in-app scheduler can call it directly
 // instead of shelling out to a separate process. `log` lets the server route
 // output wherever it wants; defaults to the console for the CLI path.
@@ -65,7 +80,7 @@ export async function refreshPendingPartners({ log = console.log } = {}) {
       continue;
     }
     try {
-      const data = await runComparison({ partnerId: p.id, force: true });
+      const data = await withTimeout(runComparison({ partnerId: p.id, force: true }), PARTNER_SCRAPE_TIMEOUT_MS, p.name);
       if (!data.cached) await saveComparisonRun(data);
       const pm = data.summary.priceMissing;
       log(`  ✓ ${p.name}: ${data.summary.kaprukaHigher} overpriced of ${data.summary.matched} matched` +

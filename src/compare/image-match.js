@@ -37,7 +37,7 @@ const IMAGE_MAX_BYTES = 4 * 1024 * 1024;
 
 let client = null;
 function getClient() {
-  if (!client) client = new OpenAI();
+  if (!client) client = new OpenAI({ timeout: 60_000, maxRetries: 2 });
   return client;
 }
 

@@ -54,7 +54,7 @@ import {
   productRows,
   invalidateReportCache,
 } from './export.js';
-import { refreshPendingPartners } from './tools/refresh-all-partners.js';
+import { refreshPendingPartners, PARTNER_SCRAPE_TIMEOUT_MS } from './tools/refresh-all-partners.js';
 import { crawlAndSaveDiscoveredSite, categoryForDomain } from './tools/crawl-discovered-sites.js';
 import { uaeCompareApiRouter } from './uae-compare/routes.js';
 import { sendWhatsAppMessage, whatsappConfigured } from './notify/whatsapp.js';
@@ -1042,7 +1042,7 @@ async function refreshAllPartners(reason) {
     let refreshed = 0;
     for (const p of partners) {
       try {
-        const data = await runComparison({ partnerId: p.id, force: true });
+        const data = await withTimeout(runComparison({ partnerId: p.id, force: true }), PARTNER_SCRAPE_TIMEOUT_MS, p.name);
         if (!data.cached) await saveComparisonRun(data);
         refreshed += 1;
         console.log(`  ✓ ${p.name}: ${data.summary.kaprukaHigher} overpriced of ${data.summary.matched} matched`);
