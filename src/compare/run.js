@@ -22,6 +22,13 @@ const CACHE_DIR = path.resolve(
 // throttled to stay under Kapruka's rate limit. Off switch for emergencies.
 const STOCK_HYDRATE_DELAY_MS = Number(process.env.KAPRUKA_STOCK_DELAY_MS || 350);
 const DISABLE_STOCK_HYDRATE = process.env.DISABLE_KAPRUKA_STOCK_HYDRATE === "1";
+// Time budget for the whole stock re-check of one partner. When Kapruka is
+// throttling (HTTP 429), each product-page fetch can burn ~90s in the retry
+// ladder, so a ~300-product partner (Stop N Shop) ran past the sweep's 20-minute
+// per-store limit and was discarded with nothing saved (2026-12-05). Past the
+// budget the remaining products simply keep the catalogue's in-stock default —
+// the same fallback as a single failed lookup — and the partner's prices save.
+const STOCK_HYDRATE_BUDGET_MS = Math.max(1, Number(process.env.KAPRUKA_STOCK_BUDGET_MINUTES) || 5) * 60 * 1000;
 
 const memoryCache = new Map();
 const refreshJobs = new Map();
@@ -35,10 +42,16 @@ function sleep(ms) {
 }
 
 async function hydrateKaprukaStock(matched, log) {
-  if (DISABLE_STOCK_HYDRATE || !matched.length) return { checked: 0, flippedOos: 0 };
+  if (DISABLE_STOCK_HYDRATE || !matched.length) return { checked: 0, flippedOos: 0, skipped: 0 };
   let checked = 0;
   let flippedOos = 0;
+  let skipped = 0;
+  const startedAt = nowMs();
   for (const row of matched) {
+    if (nowMs() - startedAt > STOCK_HYDRATE_BUDGET_MS) {
+      skipped = matched.length - checked;
+      break;
+    }
     if (checked > 0) await sleep(STOCK_HYDRATE_DELAY_MS);
     checked++;
     try {
@@ -52,7 +65,7 @@ async function hydrateKaprukaStock(matched, log) {
       log(`Stock check failed for "${row.name}": ${err.message}`);
     }
   }
-  return { checked, flippedOos };
+  return { checked, flippedOos, skipped };
 }
 
 function cacheFile(partnerId) {
@@ -161,6 +174,9 @@ async function compute(partner, log, previousPayload) {
   const stock = await hydrateKaprukaStock(result.matched, log);
   if (stock.checked) {
     log(`  Kapruka stock re-checked: ${stock.checked} matched product(s), ${stock.flippedOos} corrected to out-of-stock`);
+  }
+  if (stock.skipped) {
+    log(`  Kapruka stock re-check hit its ${Math.round(STOCK_HYDRATE_BUDGET_MS / 60000)} min budget (Kapruka is throttling) — ${stock.skipped} product(s) keep the catalogue's in-stock default`);
   }
 
   const mcp = await hydrateComparisonResultFromMcp(result, { log });
