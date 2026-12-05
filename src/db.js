@@ -97,15 +97,26 @@ async function selectBackend() {
     // A single transient network hiccup shouldn't silently strand a whole
     // crawl's data in a separate local SQLite file that other processes
     // reading via Supabase would never see — retry once before falling back.
+    // 2026-12-05: two tries 1s apart wasn't enough. The trusted scraper was
+    // restarted while this machine's DNS was flaky, fell back to an EMPTY local
+    // SQLite file for the whole life of the process, saw 0 partners, and every
+    // sweep silently refreshed nothing. Retry for ~30s, and on the trusted
+    // scraper (SCRAPE_ON_ADD=1, the machine that owns Supabase writes) refuse to
+    // fall back at all: exiting lets the 5-minute watchdog start a fresh process
+    // once the network is back, instead of running on the wrong database.
+    const ATTEMPTS = 6;
     let lastErr;
-    for (let attempt = 1; attempt <= 2; attempt++) {
+    for (let attempt = 1; attempt <= ATTEMPTS; attempt++) {
       try {
         await rest.recentComparisonRuns(1);
         return { backend: rest, kind: 'supabase-rest' };
       } catch (err) {
         lastErr = err;
-        if (attempt < 2) await new Promise((r) => setTimeout(r, 1000));
+        if (attempt < ATTEMPTS) await new Promise((r) => setTimeout(r, 1000 * attempt));
       }
+    }
+    if (process.env.SCRAPE_ON_ADD === '1') {
+      throw new Error(`Supabase REST unreachable at startup (${lastErr.message}) — refusing to fall back to local SQLite on the trusted scraper; the watchdog will retry.`);
     }
     console.warn(`! Supabase REST unreachable (${lastErr.message}); falling back to local SQLite.`);
   }
