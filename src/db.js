@@ -109,6 +109,7 @@ async function selectBackend() {
     for (let attempt = 1; attempt <= ATTEMPTS; attempt++) {
       try {
         await rest.recentComparisonRuns(1);
+        rest.enableDnsRetry?.();
         return { backend: rest, kind: 'supabase-rest' };
       } catch (err) {
         lastErr = err;
@@ -442,6 +443,7 @@ async function makePostgresBackend(connectionString) {
   `);
 
   return {
+    enableDnsRetry() { dnsRetryEnabled = true; },
     async listRemovedProducts() {
       const { rows } = await pool.query(`SELECT * FROM removed_products ORDER BY created_at DESC`);
       return rows.map(rowToRemoved);
@@ -1012,15 +1014,33 @@ async function makeSupabaseRestBackend(baseUrl, serviceKey) {
   // "latest run per partner" readers ignore — a far cheaper failure than
   // dropping the run entirely.
   const REST_RETRIES = 4; // 5 attempts total
+  // DNS failures (ENOTFOUND) are retried too, but only once selectBackend() has
+  // confirmed this project ref is real (see enableDnsRetry below) — before that,
+  // an unresolvable host should fall back to SQLite quickly, not wait minutes.
+  // 2026-12-05: this machine's DNS dropped for minutes at a time, and every
+  // Supabase call during the gap failed instantly with ENOTFOUND, so a 28-minute
+  // full sweep reported 136 failed stores and refreshed none. Wait the outage out
+  // instead: 12 tries, 5s growing to 30s, about 4.5 minutes per call.
+  let dnsRetryEnabled = false;
+  const DNS_RETRIES = 12;
   // opts.countOnly: return the row total from PostgREST's Content-Range header
   // (pair with Prefer: count=exact) instead of the response body.
   async function restFetch(path, { countOnly = false, ...opts } = {}) {
+    let dnsAttempts = 0;
     for (let attempt = 0; ; attempt++) {
       let res;
       try {
         res = await fetch(`${REST}${path}`, { ...opts, headers: { ...headers, ...(opts.headers || {}) } });
       } catch (err) {
         const code = restErrorCode(err);
+        if (code === 'ENOTFOUND' && dnsRetryEnabled && dnsAttempts < DNS_RETRIES) {
+          dnsAttempts += 1;
+          const waitMs = Math.min(5000 * dnsAttempts, 30000);
+          restRetries += 1;
+          console.warn(`  · Supabase DNS lookup failed (ENOTFOUND), retrying in ${waitMs}ms (${dnsAttempts}/${DNS_RETRIES}): ${path.slice(0, 60)}`);
+          await new Promise((r) => setTimeout(r, waitMs));
+          continue;
+        }
         if (code && RETRYABLE_REST_CODES.has(code) && attempt < REST_RETRIES) {
           const waitMs = Math.min(1000 * 2 ** attempt, 15000); // 1s, 2s, 4s, 8s
           restRetries += 1;
